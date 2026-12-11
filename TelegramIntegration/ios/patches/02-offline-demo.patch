@@ -1,0 +1,643 @@
+diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
+index 612f2c0d..f45260a1 100644
+--- a/submodules/ChatListUI/Sources/ChatListController.swift
++++ b/submodules/ChatListUI/Sources/ChatListController.swift
+@@ -169,6 +169,14 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+     private var sideListTopicIconsDisposable: Disposable?
+ 
+     /// True once the list's rows are laid out: the chat side list slides in only then. Loads the controller's node.
++    /// Automated selection in the standalone, offline simulator fixture uses the real row handler.
++    public func scheduledChatsDemoSelect(peerId: EnginePeer.Id) {
++        #if targetEnvironment(simulator)
++        guard Bundle.main.bundleIdentifier == "org.scheduledchats.preview", CommandLine.arguments.contains("--scheduled-chats-demo") else { return }
++        self.chatListDisplayNode.mainContainerNode.currentItemNode.selectChat(.peerId(peerId))
++        #endif
++    }
++
+     public var listContentsReady: Signal<Bool, NoError> {
+         return self.chatListDisplayNode.mainContainerNode.currentItemNode.contentsReady
+     }
+@@ -7247,8 +7255,11 @@ private final class ChatListLocationContext {
+         self.location = location
+         self.parentController = parentController
+         
++        // The isolated local simulator fixture has no server; only suppress connection chrome there.
++        let isScheduledChatsDemo = Bundle.main.bundleIdentifier == "org.scheduledchats.preview" && CommandLine.arguments.contains("--scheduled-chats-demo")
+         let hasProxy = context.sharedContext.accountManager.sharedData(keys: [SharedDataKeys.proxySettings])
+         |> map { sharedData -> (Bool, Bool) in
++            if isScheduledChatsDemo { return (false, false) }
+             if let settings = sharedData.entries[SharedDataKeys.proxySettings]?.get(ProxySettings.self) {
+                 return (!settings.servers.isEmpty, settings.enabled)
+             } else {
+@@ -7292,7 +7303,7 @@ private final class ChatListLocationContext {
+         #elseif DEBUG && false
+         networkState = .single(AccountNetworkState.connecting(proxy: nil))
+         #else
+-        let realNetworkState = context.account.networkState
++        let realNetworkState: Signal<AccountNetworkState, NoError> = isScheduledChatsDemo ? .single(.online(proxy: nil)) : context.account.networkState
+         networkState = Signal { subscriber in
+             let currentValue = Atomic<AccountNetworkState?>(value: nil)
+             let disposable = (realNetworkState
+diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2HeaderModel.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2HeaderModel.swift
+index 939dbdb9..061586bf 100644
+--- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2HeaderModel.swift
++++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2HeaderModel.swift
+@@ -77,8 +77,10 @@ final class ChatListV2HeaderModel {
+         self.location = location
+         self.screen = screen
+ 
++        let isScheduledChatsDemo = Bundle.main.bundleIdentifier == "org.scheduledchats.preview" && CommandLine.arguments.contains("--scheduled-chats-demo")
+         let hasProxy = context.sharedContext.accountManager.sharedData(keys: [SharedDataKeys.proxySettings])
+         |> map { sharedData -> (Bool, Bool) in
++            if isScheduledChatsDemo { return (false, false) }
+             if let settings = sharedData.entries[SharedDataKeys.proxySettings]?.get(ProxySettings.self) {
+                 return (!settings.servers.isEmpty, settings.enabled)
+             } else {
+@@ -116,7 +118,7 @@ final class ChatListV2HeaderModel {
+             peerStatus = .single(nil)
+         }
+ 
+-        let realNetworkState = context.account.networkState
++        let realNetworkState: Signal<AccountNetworkState, NoError> = isScheduledChatsDemo ? .single(.online(proxy: nil)) : context.account.networkState
+         let networkState: Signal<AccountNetworkState, NoError> = Signal { subscriber in
+             let currentValue = Atomic<AccountNetworkState?>(value: nil)
+             let disposable = (realNetworkState
+diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2Screen.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2Screen.swift
+index 2166c081..bdd931b5 100644
+--- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2Screen.swift
++++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2Screen.swift
+@@ -766,6 +766,14 @@ public final class ChatListV2Screen: ViewControllerComponentContainer, ChatListC
+     }
+ 
+ 
++    /// Automated selection in the isolated simulator fixture uses the same native action as a row tap.
++    public func scheduledChatsDemoSelect(peerId: EnginePeer.Id) {
++        #if targetEnvironment(simulator)
++        guard Bundle.main.bundleIdentifier == "org.scheduledchats.preview", CommandLine.arguments.contains("--scheduled-chats-demo") else { return }
++        self.componentView?.keyboardPage?.selectChat(.peerId(peerId))
++        #endif
++    }
++
+     public var listContentsReady: Signal<Bool, NoError> {
+         return self.shared.listContentsReady.get()
+     }
+diff --git a/submodules/TelegramUI/Components/ChatScheduleTimeController/Sources/ChatScheduleTimeScreen.swift b/submodules/TelegramUI/Components/ChatScheduleTimeController/Sources/ChatScheduleTimeScreen.swift
+index 598805ed..2dee1ee2 100644
+--- a/submodules/TelegramUI/Components/ChatScheduleTimeController/Sources/ChatScheduleTimeScreen.swift
++++ b/submodules/TelegramUI/Components/ChatScheduleTimeController/Sources/ChatScheduleTimeScreen.swift
+@@ -115,6 +115,9 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+         
+         private var isPickingTime = false
+         private var isPickingRepeatPeriod = false
++        #if targetEnvironment(simulator)
++        private var scheduledChatsFilmDidStart = false
++        #endif
+                 
+         private var repeatPeriod: Int32?
+         
+@@ -257,7 +260,30 @@ private final class ChatScheduleTimeSheetContentComponent: Component {
+                         
+             self.component = component
+             self.state = state
+-            
++            #if targetEnvironment(simulator)
++            // Recording-only harness. The actual picker and its normal confirmation are reused.
++            if !self.scheduledChatsFilmDidStart, Bundle.main.bundleIdentifier == "org.scheduledchats.preview",
++               CommandLine.arguments.contains("--scheduled-chats-demo"), CommandLine.arguments.contains("--scheduled-chats-film"),
++               case .scheduledMessages = component.mode {
++                self.scheduledChatsFilmDidStart = true
++                Queue.mainQueue().after(0.85) { [weak self] in
++                    guard let self else { return }
++                    let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date(timeIntervalSinceNow: 86400)
++                    let date = Calendar.current.date(bySettingHour: 13, minute: 45, second: 0, of: tomorrow) ?? tomorrow
++                    self.date = date
++                    self.datePicker?.date = date
++                    self.state?.updated(transition: .easeInOut(duration: 0.22))
++                    NSLog("[ScheduledChatsFilm] date selected")
++                }
++                Queue.mainQueue().after(2.6) { [weak self] in
++                    guard let self, let component = self.component, let controller = self.environment?.controller() as? ChatScheduleTimeScreen, let date = self.date else { return }
++                    NSLog("[ScheduledChatsFilm] confirm schedule")
++                    controller.completion(ChatScheduleTimeScreen.Result(time: Int32(date.timeIntervalSince1970), repeatPeriod: self.repeatPeriod, silentPosting: self.isSilentPosting))
++                    component.dismiss()
++                }
++            }
++            #endif
++
+             let strings = environment.strings
+             
+             let sideInset: CGFloat = 39.0
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index 6444271d..7bd271d0 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -58,6 +58,8 @@ import LiquidGlassShapes
+ import MTProtoRustEngine
+ import ChatControllerInteraction
+ import ChatMediaSend
++import ChatListUI
++import ChatListV2Screen
+ 
+ #if DEBUG
+ import AlertComponent
+@@ -587,6 +589,13 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             }
+         }
+         
++        // This fixture is isolated to the dedicated simulator bundle. It never uses an actual account.
++        let isScheduledChatsDemo: Bool
++        #if targetEnvironment(simulator)
++        isScheduledChatsDemo = Bundle.main.bundleIdentifier == "org.scheduledchats.preview" && CommandLine.arguments.contains("--scheduled-chats-demo")
++        #else
++        isScheduledChatsDemo = false
++        #endif
+         let networkArguments = NetworkInitializationArguments(
+             apiId: apiId,
+             apiHash: apiHash,
+@@ -684,7 +693,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             // Only the main app passes a factory: extensions stay on MtProtoKit. Whether the Rust
+             // engine runs is decided per account by resolveNetworkEngine (Debug Settings switch,
+             // mtproto_engine_rust_disabled, the factory's own declines).
+-            networkEngineFactory: RustNetworkEngineFactory()
++            networkEngineFactory: isScheduledChatsDemo ? nil : RustNetworkEngineFactory()
+         )
+         
+         guard let appGroupUrl = maybeAppGroupUrl else {
+@@ -710,14 +719,16 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         let isUITest = CommandLine.arguments.contains("--ui-test")
+ 
+         let rootPath: String
+-        if isUITest {
++        if isScheduledChatsDemo {
++            rootPath = rootPathForBasePath(appGroupUrl.path + "/scheduled-chats-demo-" + UUID().uuidString)
++        } else if isUITest {
+             let testDataPath = appGroupUrl.path + "/telegram-ui-tests-data"
+             let _ = try? FileManager.default.removeItem(atPath: testDataPath)
+             rootPath = rootPathForBasePath(testDataPath)
+         } else {
+             rootPath = rootPathForBasePath(appGroupUrl.path)
+         }
+-        if !isUITest {
++        if !isUITest && !isScheduledChatsDemo {
+             performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
+         }
+         
+@@ -1119,7 +1130,11 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             }
+         }
+         
+-        let sharedContextSignal = currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle)
++        let scheduledChatsDemoReady: Signal<Void, NoError> = isScheduledChatsDemo ? seedScheduledChatsDemo(accountManager: accountManager, rootPath: rootPath, encryptionParameters: encryptionParameters) : .single(())
++        let sharedContextSignal = scheduledChatsDemoReady
++        |> mapToSignal { _ in
++            return currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle)
++        }
+         |> map { initialPresentationDataAndSettings -> (AccountManager, InitialPresentationDataAndSettings) in
+             return (accountManager, initialPresentationDataAndSettings)
+         }
+@@ -1155,7 +1170,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+                         self.mainWindow.coveringView = nil
+                     }
+                 }
+-            }, appDelegate: self, testingEnvironment: isUITest)
++            }, appDelegate: self, testingEnvironment: isUITest || isScheduledChatsDemo)
+             navigationBarOverflowMenuPresenter = { [weak sharedContext] sourceView, items in
+                 guard let sharedContext, let mainWindow = sharedContext.mainWindow else {
+                     return
+@@ -1515,6 +1530,22 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+ 
+                     self.mainWindow.debugAction = nil
+                     self.mainWindow.viewController = context.rootController
++                    #if targetEnvironment(simulator)
++                    if isScheduledChatsDemo && firstTime && CommandLine.arguments.contains("--scheduled-chats-film") {
++                        ScheduledChatsFilm.launch(root: context.rootController, context: context.context)
++                    } else if isScheduledChatsDemo && firstTime && CommandLine.arguments.contains("--scheduled-chats-open-queue"), let list = context.rootController.chatListController {
++                        let _ = (list.listContentsReady |> filter { $0 } |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak list] _ in
++                            Queue.mainQueue().after(1.0) {
++                                let peerId = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(777001))
++                                if let list = list as? ChatListV2Screen {
++                                    list.scheduledChatsDemoSelect(peerId: peerId)
++                                } else if let list = list as? ChatListControllerImpl {
++                                    list.scheduledChatsDemoSelect(peerId: peerId)
++                                }
++                            }
++                        })
++                    }
++                    #endif
+                     
+                     #if DEBUG
+                     if firstTime {
+@@ -3789,3 +3820,123 @@ private final class NavigationBarOverflowMenuReferenceSource: ContextReferenceCo
+         return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds)
+     }
+ }
++
++
++// MARK: - Scheduled Chats isolated simulator fixture
++private func seedScheduledChatsDemo(accountManager: AccountManager<TelegramAccountManagerTypes>, rootPath: String, encryptionParameters: ValueBoxEncryptionParameters) -> Signal<Void, NoError> {
++    #if targetEnvironment(simulator)
++    let id = generateAccountRecordId()
++    let now = Int32(Date().timeIntervalSince1970)
++    func peerId(_ value: Int64) -> PeerId {
++        return PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(value))
++    }
++    let me = peerId(777000)
++    // The distributed fixture uses Telegram’s generated initials; no bundled portrait assets.
++    let demoAvatarStrings: [Int64: String] = [:]
++    let demoAvatars = demoAvatarStrings.compactMapValues { Data(base64Encoded: $0) }
++    func avatarResource(_ value: Int64) -> LocalFileMediaResource {
++        return LocalFileMediaResource(fileId: 90000000 + value, size: demoAvatars[value].map { Int64($0.count) })
++    }
++    func user(_ value: Int64, _ first: String, _ last: String?) -> TelegramUser {
++        let photo: [TelegramMediaImageRepresentation] = demoAvatars[value] == nil ? [] : [TelegramMediaImageRepresentation(dimensions: PixelDimensions(width: 128, height: 128), resource: avatarResource(value), progressiveSizes: [], immediateThumbnailData: nil, hasVideo: false, isPersonal: false)]
++        return TelegramUser(id: peerId(value), accessHash: .personal(value * 1001), firstName: first, lastName: last, username: nil, phone: nil, photo: photo, botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
++    }
++    let rows: [(TelegramUser, String, Int32, UInt16?, Int32)] = [
++        (user(777010, "Emily", "Carter"), "I've sent the new designs over!", 600, 0, 0),
++        (user(777011, "Daniel", "Lee"), "See you at the office tomorrow", 1200, 1, 0),
++        (user(777012, "Sofia", "Martin"), "That looks great, thank you!", 1800, nil, 2),
++        (user(777013, "James", "Wilson"), "Let's catch up soon", 3600, nil, 0),
++        (user(777014, "Mia", "Chen"), "I'll send you the link", 7200, nil, 1),
++        (user(777015, "Lucas", "Brown"), "Sounds like a plan", 10800, nil, 0),
++        (user(777016, "Isabella", "Moretti"), "Thank you for the recommendation", 14400, nil, 0),
++        (user(777017, "Noah", "Taylor"), "The meeting moved to Friday", 86400, nil, 5),
++        (user(777018, "Amelia", "Scott"), "Talk later!", 90000, nil, 0)
++    ]
++    let alex = user(777001, "Alex", "Morgan")
++    let selfUser = user(777000, "Demo", "User")
++    let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date(timeIntervalSinceNow: 86400)
++    let delivery = Int32((Calendar.current.date(bySettingHour: 13, minute: 45, second: 0, of: tomorrow) ?? tomorrow).timeIntervalSince1970)
++    let isEmptyScenario = CommandLine.arguments.contains("--scheduled-chats-empty") || CommandLine.arguments.contains("--scheduled-chats-film")
++    let postboxPath = rootPath + "/" + accountRecordIdPathName(id) + "/postbox"
++    // Same hermetic loopback proxy as the official ComposerHarness. No real credentials or remote traffic.
++    return accountManager.transaction { transaction -> Void in
++        _ = updateProxySettingsInteractively(transaction: transaction) { _ in
++            let loopback = ProxyServerSettings(host: "127.0.0.1", port: 1, connection: .socks5(username: nil, password: nil))
++            return ProxySettings(enabled: true, servers: [loopback], activeServer: loopback, useForCalls: false)
++        }
++    }
++    |> mapToSignal { _ in
++        return updatePresentationThemeSettingsInteractively(accountManager: accountManager) { settings in
++            return settings.withUpdatedTheme(.builtin(.night))
++        }
++    }
++    |> mapToSignal { _ -> Signal<PostboxResult, NoError> in
++        return openPostbox(basePath: postboxPath, seedConfiguration: telegramPostboxSeedConfiguration, encryptionParameters: encryptionParameters, timestampForAbsoluteTimeBasedOperations: now, isMainProcess: false, isTemporary: false, isReadOnly: false, useCopy: false, useCaches: false, removeDatabaseOnError: false)
++    }
++    |> mapToSignal { result -> Signal<Void, NoError> in
++        guard case let .postbox(postbox) = result else { return .complete() }
++        for (uid, imageData) in demoAvatars {
++            postbox.mediaBox.storeResourceData(avatarResource(uid).id, data: imageData, synchronous: true)
++        }
++        return postbox.transaction { transaction -> Void in
++            transaction.setState(AuthorizedAccountState(isTestingEnvironment: true, masterDatacenterId: 2, peerId: me, state: AuthorizedAccountState.State(pts: 1, qts: 0, date: now, seq: 1), invalidatedChannels: []))
++            let peers = [selfUser, alex] + rows.map { $0.0 }
++            transaction.updatePeersInternal(peers, update: { _, updated in updated })
++            transaction.replaceContactPeerIds(Set(rows.map { $0.0.id } + [alex.id]))
++            for groupId: PeerGroupId in [.root, .group(1)] {
++                for hole in transaction.allChatListHoles(groupId: groupId) {
++                    transaction.replaceChatListHole(groupId: groupId, index: hole.index, hole: nil)
++                }
++            }
++            var messages: [StoreMessage] = []
++            for (offset, row) in rows.enumerated() {
++                let peer = row.0
++                let messageId = Int32(1000 + offset)
++                transaction.updatePeerChatListInclusion(peer.id, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: row.3, minTimestamp: nil))
++                transaction.updateCurrentPeerNotificationSettings([peer.id: TelegramPeerNotificationSettings.defaultSettings])
++                transaction.removeHole(peerId: peer.id, threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... (Int32.max - 1))
++                transaction.setMessageHistoryAnchor(peerId: peer.id, namespace: Namespaces.Message.Cloud, anchor: .id(messageId - 1))
++                messages.append(StoreMessage(id: MessageId(peerId: peer.id, namespace: Namespaces.Message.Cloud, id: messageId), customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: now - row.2, flags: [.Incoming], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: peer.id, text: row.1, attributes: [], media: []))
++            }
++            _ = transaction.addMessages(messages, location: .InOrder)
++            for (offset, row) in rows.enumerated() {
++                let messageId = Int32(1000 + offset)
++                transaction.resetIncomingReadStates([row.0.id: [Namespaces.Message.Cloud: .idBased(maxIncomingReadId: row.4 == 0 ? messageId : messageId - 1, maxOutgoingReadId: messageId, maxKnownId: messageId, count: row.4, markedUnread: false)]])
++            }
++            transaction.updateCurrentPeerNotificationSettings([alex.id: TelegramPeerNotificationSettings.defaultSettings])
++            // Offline demo: the local peer profile is complete, including the absence of a business intro.
++            transaction.updatePeerCachedData(peerIds: Set([alex.id]), update: { _, current in
++                return (current as? CachedUserData ?? CachedUserData()).withUpdatedBusinessIntro(nil)
++            })
++            transaction.updatePeerPresencesInternal(presences: [alex.id: TelegramUserPresence(status: .present(until: now - 300), lastActivity: now - 300)], merge: { _, updated in updated })
++            transaction.setMessageHistoryAnchor(peerId: alex.id, namespace: Namespaces.Message.Cloud, anchor: .id(1))
++            transaction.removeHole(peerId: alex.id, threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... (Int32.max - 1))
++            if let url = Bundle.main.url(forResource: "HandWaveEmoji", withExtension: "tgs"), let data = try? Data(contentsOf: url) {
++                let resource = LocalFileMediaResource(fileId: 90007999, size: Int64(data.count))
++                postbox.mediaBox.storeResourceData(resource.id, data: data, synchronous: true)
++                let file = TelegramMediaFile(fileId: MediaId(namespace: Namespaces.Media.CloudFile, id: 90007999), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: "application/x-tgsticker", size: Int64(data.count), attributes: [.FileName(fileName: "sticker.tgs"), .Sticker(displayText: "👋", packReference: nil, maskData: nil), .ImageSize(size: PixelDimensions(width: 512, height: 512))], alternativeRepresentations: [])
++                if let entry = CodableEntry(RecentMediaItem(file)) {
++                    transaction.replaceOrderedItemListItems(collectionId: Namespaces.OrderedItemList.CloudGreetingStickers, items: [OrderedItemListEntry(id: RecentMediaItemId(file.fileId).rawValue, contents: entry)])
++                }
++            }
++            if !isEmptyScenario {
++                transaction.updatePeerChatListInclusion(alex.id, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
++                _ = transaction.addMessages([StoreMessage(id: MessageId(peerId: alex.id, namespace: Namespaces.Message.ScheduledCloud, id: 2000), customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: delivery, flags: [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: me, text: "Hey Alex! I'll be in town tomorrow. Want to grab coffee after work? I can send you the details in the morning.", attributes: [], media: [])], location: .Random)
++            }
++            Logger.shared.log("ScheduledChatsDemo", "Seeded local test peers and scheduled queue; root: \(rootPath)")
++        }
++    }
++    |> take(1)
++    |> mapToSignal { _ in
++        return accountManager.transaction { transaction -> Void in
++            transaction.updateRecord(id, { _ in
++                return AccountRecord(id: id, attributes: [.environment(AccountEnvironmentAttribute(environment: .test)), .sortOrder(AccountSortOrderAttribute(order: 0))], temporarySessionId: nil)
++            })
++            transaction.setCurrentId(id)
++            transaction.removeAuth()
++        }
++    }
++    #else
++    return .single(())
++    #endif
++}
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerOpenMessageContextMenu.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerOpenMessageContextMenu.swift
+index fe873b27..f40a7639 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatControllerOpenMessageContextMenu.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerOpenMessageContextMenu.swift
+@@ -110,7 +110,8 @@ extension ChatControllerImpl {
+                         }
+                     } else {
+                         let numberOfComponents = message.text.components(separatedBy: CharacterSet.whitespacesAndNewlines).count
+-                        let displayTextSelectionTip = numberOfComponents >= 3 && !message.text.isEmpty && chatTextSelectionTips < 3 && !isAd
++                        let isFilmDemo = Bundle.main.bundleIdentifier == "org.scheduledchats.preview" && CommandLine.arguments.contains("--scheduled-chats-film")
++                        let displayTextSelectionTip = !isFilmDemo && numberOfComponents >= 3 && !message.text.isEmpty && chatTextSelectionTips < 3 && !isAd
+                         if displayTextSelectionTip {
+                             let _ = ApplicationSpecificNotice.incrementChatTextSelectionTips(accountManager: self.context.sharedContext.accountManager).startStandalone()
+                             tip = .textSelection
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatMessageDisplaySendMessageOptions.swift b/submodules/TelegramUI/Sources/Chat/ChatMessageDisplaySendMessageOptions.swift
+index 1001ce26..ab38eb2c 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatMessageDisplaySendMessageOptions.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatMessageDisplaySendMessageOptions.swift
+@@ -34,7 +34,7 @@ private func makeRichTextSendPreview(context: AccountContext, content: ChatInput
+     return ChatSendMessageRichTextPreview(context: context, instantPage: instantPage(from: content))
+ }
+ 
+-func chatMessageDisplaySendMessageOptions(selfController: ChatControllerImpl, node: ASDisplayNode, gesture: ContextGesture) {
++func chatMessageDisplaySendMessageOptions(selfController: ChatControllerImpl, node: ASDisplayNode, gesture: ContextGesture?) {
+     guard let peerId = selfController.chatLocation.peerId, let textInputView = selfController.chatDisplayNode.textInputView(), let layout = selfController.validLayout else {
+         return
+     }
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index 51ea8df4..9cccf789 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -6899,7 +6899,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+             }
+         })
+         
+-        self.networkStateDisposable = (context.account.networkState |> deliverOnMainQueue).startStrict(next: { [weak self] state in
++        let isScheduledChatsDemo = Bundle.main.bundleIdentifier == "org.scheduledchats.preview" && CommandLine.arguments.contains("--scheduled-chats-demo")
++        let titleNetworkState: Signal<AccountNetworkState, NoError> = isScheduledChatsDemo ? .single(.online(proxy: nil)) : context.account.networkState
++        self.networkStateDisposable = (titleNetworkState |> deliverOnMainQueue).startStrict(next: { [weak self] state in
+             if let strongSelf = self, case .standard(.default) = strongSelf.presentationInterfaceState.mode {
+                 strongSelf.chatTitleView?.updateNetworkState(networkState: state, transition: .spring(duration: 0.4))
+             }
+@@ -10267,6 +10269,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+     }
+     
+     func displayMediaRecordingTooltip() {
++        #if targetEnvironment(simulator)
++        if Bundle.main.bundleIdentifier == "org.scheduledchats.preview", CommandLine.arguments.contains("--scheduled-chats-film") { return }
++        #endif
+         guard let peer = self.presentationInterfaceState.renderedPeer?.peer else {
+             return
+         }
+diff --git a/submodules/TelegramUI/Sources/ScheduledChatsFilm.swift b/submodules/TelegramUI/Sources/ScheduledChatsFilm.swift
+new file mode 100644
+index 00000000..4ba53ef4
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/ScheduledChatsFilm.swift
+@@ -0,0 +1,232 @@
++import Foundation
++import UIKit
++import AsyncDisplayKit
++import Display
++import Postbox
++import SwiftSignalKit
++import TelegramCore
++import AccountContext
++import ChatInterfaceState
++import ChatPresentationInterfaceState
++import ChatMessageItemView
++import ChatTextInputPanelNode
++import ChatSendMessageActionUI
++import ChatScheduleTimeController
++import ContextUI
++import ChatListUI
++import ChatListV2Screen
++
++#if targetEnvironment(simulator)
++/// Offline fixture orchestration. Native controls are used; local transactions stand in for
++/// server acknowledgments. No real credentials, remote messaging or production behavior changes.
++final class ScheduledChatsFilm {
++    private static var retained: ScheduledChatsFilm?
++    private let root: TelegramRootController
++    private let context: AccountContext
++    private let peerId = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(777001))
++    private var initialStack: [UIViewController] = []
++    private let message = "Hey Alex coffee after work tomorrow"
++    private var recordedMessageId: MessageId?
++    private var didStart = false
++
++    private init(root: TelegramRootController, context: AccountContext) {
++        self.root = root
++        self.context = context
++    }
++
++    static func launch(root: TelegramRootController, context: AccountContext) {
++        guard Bundle.main.bundleIdentifier == "org.scheduledchats.preview",
++              CommandLine.arguments.contains("--scheduled-chats-demo"),
++              CommandLine.arguments.contains("--scheduled-chats-film") else { return }
++        let film = ScheduledChatsFilm(root: root, context: context)
++        Self.retained = film
++        film.start()
++    }
++
++    private func log(_ stage: String) {
++        NSLog("[ScheduledChatsFilm] %@", stage)
++    }
++
++    private func later(_ seconds: Double, _ action: @escaping () -> Void) {
++        Queue.mainQueue().after(seconds, action)
++    }
++
++    private func start() {
++        guard let list = self.root.chatListController else { return }
++        let _ = (list.listContentsReady |> filter { $0 } |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak self] _ in
++            guard let self, !self.didStart else { return }
++            self.didStart = true
++            self.later(0.6) {
++                self.initialStack = self.root.viewControllers
++                self.log("start empty chat")
++                let chat = ChatControllerImpl(context: self.context, chatLocation: .peer(id: self.peerId))
++                self.root.pushViewController(chat)
++                let _ = (chat.ready.get() |> filter { $0 } |> take(1) |> deliverOnMainQueue).startStandalone(next: { [self, weak chat] _ in
++                    guard let chat else { return }
++                    self.later(0.9) {
++                        self.log("focus composer")
++                        chat.activateInput(type: .text)
++                        chat.chatDisplayNode.textInputPanelNode?.ensureFocusedOnTap()
++                        self.later(0.50) { self.type(chat: chat, offset: 0, characters: Array(self.message)) }
++                    }
++                })
++            }
++        })
++    }
++
++    private func type(chat: ChatControllerImpl, offset: Int, characters: [Character]) {
++        guard offset < characters.count else {
++            self.log("composer complete")
++            self.later(0.55) { self.showSendMenu(chat: chat) }
++            return
++        }
++        let character = String(characters[offset])
++        self.log("key \(offset) \(character == " " ? "SPACE" : character)")
++        let text = String(characters.prefix(offset + 1))
++        chat.updateChatPresentationInterfaceState(animated: true, interactive: true, saveInterfaceState: false, { state in
++            return state.updatedInterfaceState { $0.withUpdatedComposeInputState(ChatTextInputState(inputText: NSAttributedString(string: text))) }
++        })
++        // A slower, natural, readable cadence; each character has its own cue.
++        let interval = character == " " ? 0.145 : [0.100, 0.125, 0.115, 0.135][offset % 4]
++        self.later(interval) { self.type(chat: chat, offset: offset + 1, characters: characters) }
++    }
++
++    private func showSendMenu(chat: ChatControllerImpl) {
++        self.log("open native send menu")
++        if let source = chat.chatDisplayNode.textInputPanelNode?.sendActionButtons {
++            chatMessageDisplaySendMessageOptions(selfController: chat, node: source, gesture: nil)
++        }
++        self.later(1.7) {
++            let openCalendar = {
++                self.later(0.18) {
++                    self.log("open native calendar")
++                    chat.presentScheduleTimePicker(completion: { (result: ChatScheduleTimeScreen.Result) in
++                        self.storeScheduled(chat: chat, time: result.time)
++                    })
++                }
++            }
++            if let menu = chat.sendMessageActionsController {
++                menu.dismiss(completion: openCalendar)
++            } else {
++                self.log("WARN send menu not available")
++                openCalendar()
++            }
++        }
++    }
++
++    private func storeScheduled(chat: ChatControllerImpl, time: Int32) {
++        self.log("local schedule acknowledgment")
++        chat.updateChatPresentationInterfaceState(animated: false, interactive: false, saveInterfaceState: true, { state in
++            return state.updatedInterfaceState { $0.withUpdatedComposeInputState(ChatTextInputState(inputText: NSAttributedString(string: ""))) }
++        })
++        let id = MessageId(peerId: self.peerId, namespace: Namespaces.Message.ScheduledCloud, id: 2000)
++        self.recordedMessageId = id
++        let postbox = self.context.account.postbox
++        let author = self.context.account.peerId
++        let text = self.message
++        let _ = (postbox.transaction { transaction -> Void in
++            transaction.updatePeerChatListInclusion(id.peerId, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
++            _ = transaction.addMessages([StoreMessage(id: id, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: time, flags: [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: author, text: text, attributes: [], media: [])], location: .Random)
++        } |> deliverOnMainQueue).startStandalone(next: { [weak self, weak chat] _ in
++            guard let self, let chat else { return }
++            self.later(0.65) {
++                self.log("first scheduled queue")
++                chat.openScheduledMessages(force: true, completion: { [self] _ in
++                    self.later(1.85) { self.closeFirstQueue(chat: chat) }
++                })
++            }
++        })
++    }
++
++    private func closeFirstQueue(chat: ChatControllerImpl) {
++        // Close only the modal; the original dialog must be visible before going back.
++        self.log("tap close first queue")
++        _ = self.root.popViewController(animated: true)
++        self.later(1.05) {
++            self.log("tap back from original chat")
++            if self.root.topViewController === chat {
++                _ = self.root.popViewController(animated: true)
++            } else {
++                self.log("WARN unexpected first back stack")
++                self.root.setViewControllers(self.initialStack, animated: true)
++            }
++            self.later(0.45) {
++                self.log("scheduled-only row visible")
++                self.later(1.65) {
++                    self.log("select scheduled row")
++                    self.selectRow()
++                    self.later(1.35) { self.openMessageMenu(attempt: 0) }
++                }
++            }
++        }
++    }
++
++    private func selectRow() {
++        if let list = self.root.chatListController as? ChatListV2Screen {
++            list.scheduledChatsDemoSelect(peerId: self.peerId)
++        } else if let list = self.root.chatListController as? ChatListControllerImpl {
++            list.scheduledChatsDemoSelect(peerId: self.peerId)
++        }
++    }
++
++    private func openMessageMenu(attempt: Int) {
++        guard let queue = self.root.topViewController as? ChatControllerImpl, queue.subject == .scheduledMessages else {
++            if attempt < 4 { self.later(0.45) { self.openMessageMenu(attempt: attempt + 1) } }
++            else { self.log("ERROR scheduled row did not navigate to queue") }
++            return
++        }
++        var found = false
++        queue.chatDisplayNode.historyNode.forEachVisibleItemNode { node in
++            if !found, let item = node as? ChatMessageItemView, item.item?.message.id == self.recordedMessageId {
++                found = true
++                item.openMessageContextMenu()
++            }
++        }
++        if !found && attempt < 4 {
++            self.later(0.45) { self.openMessageMenu(attempt: attempt + 1) }
++            return
++        }
++        self.log(found ? "native scheduled message menu" : "WARN scheduled message node unavailable")
++        self.later(1.85) {
++            queue.currentContextController?.dismiss()
++            self.sendNow()
++        }
++    }
++
++    private func sendNow() {
++        guard let id = self.recordedMessageId else { return }
++        self.log("local send-now acknowledgment")
++        let author = self.context.account.peerId
++        let now = Int32(Date().timeIntervalSince1970)
++        let deliveredId = MessageId(peerId: self.peerId, namespace: Namespaces.Message.Cloud, id: 2001)
++        let text = self.message
++        let _ = (self.context.account.postbox.transaction { transaction -> Void in
++            guard let message = transaction.getMessage(id) else { return }
++            transaction.deleteMessages([id], forEachMedia: nil)
++            transaction.setMessageHistoryAnchor(peerId: deliveredId.peerId, namespace: Namespaces.Message.Cloud, anchor: .id(deliveredId.id - 1))
++            _ = transaction.addMessages([StoreMessage(id: deliveredId, customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: now, flags: [.WasScheduled], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: author, text: message.text.isEmpty ? text : message.text, attributes: [], media: [])], location: .InOrder)
++            transaction.resetIncomingReadStates([deliveredId.peerId: [Namespaces.Message.Cloud: .idBased(maxIncomingReadId: deliveredId.id, maxOutgoingReadId: deliveredId.id - 1, maxKnownId: deliveredId.id, count: 0, markedUnread: false)]])
++        } |> deliverOnMainQueue).startStandalone(next: { [weak self] _ in
++            guard let self else { return }
++            self.later(0.95) {
++                self.log("tap close empty queue")
++                _ = self.root.popViewController(animated: true)
++                self.later(1.05) {
++                    self.log("open regular sent chat")
++                    self.selectRow()
++                    self.later(1.95) {
++                        self.log("tap back from sent chat")
++                        _ = self.root.popViewController(animated: true)
++                        self.later(0.45) {
++                            self.log("final regular chat row")
++                            self.later(1.65) { self.log("complete") }
++                        }
++                    }
++                }
++            }
++        })
++    }
++}
++#else
++enum ScheduledChatsFilm {}
++#endif

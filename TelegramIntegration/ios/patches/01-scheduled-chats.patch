@@ -1,0 +1,522 @@
+diff --git a/Telegram/Telegram-iOS/en.lproj/Localizable.strings b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
+index ca179ac6..1a45b3cd 100644
+--- a/Telegram/Telegram-iOS/en.lproj/Localizable.strings
++++ b/Telegram/Telegram-iOS/en.lproj/Localizable.strings
+@@ -2114,6 +2114,7 @@
+ "Conversation.EditingMessagePanelTitle" = "Edit Message";
+ 
+ "DialogList.Draft" = "Draft";
++"DialogList.Scheduled" = "Scheduled";
+ "Embed.PlayingInPIP" = "This video is playing in Picture in Picture";
+ 
+ "StickerPacksSettings.FeaturedPacks" = "Trending Stickers";
+diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
+index 044aa755..612f2c0d 100644
+--- a/submodules/ChatListUI/Sources/ChatListController.swift
++++ b/submodules/ChatListUI/Sources/ChatListController.swift
+@@ -1247,6 +1247,24 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+                     return
+                 }
+                 
++                if threadId == nil, promoInfo == nil, peer.id != self.context.account.peerId,
++                   self.chatListDisplayNode.mainContainerNode.currentItemNode.isScheduledOnlyPeer(peer.id),
++                   let navigationController = self.navigationController as? NavigationController {
++                    // Same native modal presentation used by ChatController.openScheduledMessages.
++                    let controller = self.context.sharedContext.makeChatController(
++                        context: self.context,
++                        chatLocation: .peer(id: peer.id),
++                        subject: .scheduledMessages,
++                        botStart: nil,
++                        mode: .standard(.default),
++                        params: nil
++                    )
++                    controller.navigationPresentation = .modal
++                    navigationController.pushViewController(controller)
++                    self.chatListDisplayNode.mainContainerNode.currentItemNode.clearHighlightAnimated(true)
++                    return
++                }
++
+                 let subject: ChatControllerSubject? = nil
+                 
+                 var forumSourcePeer: Signal<EnginePeer?, NoError> = .single(nil)
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListItem.swift b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+index fda06c0c..c0a6da58 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListItem.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+@@ -138,6 +138,7 @@ public enum ChatListItemContent {
+     
+     public struct PeerData {
+         public var messages: [EngineMessage]
++        public var scheduledPreview: EngineMessage?
+         public var peer: EngineRenderedPeer
+         public var avatarPeer: EngineRenderedPeer?
+         public var threadInfo: ThreadInfo?
+@@ -194,9 +195,11 @@ public enum ChatListItemContent {
+             tags: [Tag],
+             customMessageListData: CustomMessageListData? = nil,
+             isSideListAllThreadsItem: Bool = false,
+-            isSpam: Bool = false
++            isSpam: Bool = false,
++            scheduledPreview: EngineMessage? = nil
+         ) {
+             self.messages = messages
++            self.scheduledPreview = scheduledPreview
+             self.peer = peer
+             self.avatarPeer = avatarPeer
+             self.threadInfo = threadInfo
+@@ -2607,6 +2610,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+             
+             let account = item.context.account
+             var messages: [EngineMessage]
++            var scheduledPreview: EngineMessage?
+             enum ContentPeer {
+                 case chat(EngineRenderedPeer)
+                 case group([EngineChatList.GroupItem.Item])
+@@ -2655,7 +2659,14 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                     displayAsMessage = true
+                     hasFailedMessages = false
+                 case let .peer(peerData):
+-                    let messagesValue = peerData.messages
++                    var messagesValue = peerData.messages
++                    // Reuse the native rich preview renderer, but do not expose this as a regular
++                    // history message outside this row's layout pass.
++                    if messagesValue.isEmpty, peerData.draftState == nil, peerData.mediaDraftContentType == nil,
++                       let preview = peerData.scheduledPreview {
++                        scheduledPreview = preview
++                        messagesValue = [preview]
++                    }
+                     let peerValue = peerData.peer
+                     if case .community = peerValue.peer {
+                         isCommunity = true
+@@ -3711,6 +3722,15 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                     titleAttributedString = NSAttributedString(string: item.presentationData.strings.ChatList_ArchivedChatsTitle, font: titleFont, textColor: theme.titleColor)
+             }
+             
++            if scheduledPreview != nil {
++                let strings = item.presentationData.strings
++                let label = strings.primaryComponent.dict["DialogList.Scheduled"] ?? strings.secondaryComponent?.dict["DialogList.Scheduled"] ?? "Scheduled"
++                let scheduledText = NSMutableAttributedString(string: label + ": ", font: textFont, textColor: item.presentationData.theme.list.itemAccentColor)
++                scheduledText.append(attributedText)
++                attributedText = scheduledText
++                authorAttributedString = nil
++                accessibilityDraftText = attributedText.string
++            }
+             attributedText = renderInstantPagePreviewIcons(attributedText, font: textFont, textColor: theme.messageTextColor)
+             textAttributedString = attributedText
+             
+@@ -3728,6 +3748,24 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                 dateText = "\(messageCount)"
+             } else if case let .peer(peerData) = item.content, let customMessageListData = peerData.customMessageListData, customMessageListData.hideDate {
+                 dateText = " "
++            } else if let scheduledPreview {
++                let strings = item.presentationData.strings
++                if scheduledPreview.timestamp == scheduleWhenOnlineTimestamp {
++                    dateText = strings.ScheduledMessages_ScheduledOnline
++                } else {
++                    let date = Date(timeIntervalSince1970: TimeInterval(scheduledPreview.timestamp))
++                    let time = stringForMessageTimestamp(timestamp: scheduledPreview.timestamp, dateTimeFormat: item.presentationData.dateTimeFormat)
++                    if Calendar.current.isDateInToday(date) {
++                        dateText = time
++                    } else if Calendar.current.isDateInTomorrow(date) {
++                        dateText = strings.Time_TomorrowAt(time).string
++                    } else {
++                        let formatter = DateFormatter()
++                        formatter.dateStyle = .short
++                        formatter.timeStyle = .none
++                        dateText = formatter.string(from: date) + ", " + time
++                    }
++                }
+             } else if let topIndex {
+                 var t = Int(topIndex.timestamp)
+                 var timeinfo = tm()
+@@ -3760,7 +3798,10 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                 dateAttributedString = NSAttributedString(string: dateText, font: dateFont, textColor: theme.dateTextColor)
+             }
+             
+-            if !isPeerGroup, let message = messages.last, message.author?.id == account.peerId && !hasDraft {
++            if scheduledPreview != nil {
++                // A queued message is not delivered/read. Use the existing native clock resources.
++                statusState = .clock(PresentationResourcesChatList.clockFrameImage(item.presentationData.theme), PresentationResourcesChatList.clockMinImage(item.presentationData.theme))
++            } else if !isPeerGroup, let message = messages.last, message.author?.id == account.peerId && !hasDraft {
+                 if message.flags.isSending && !message._asMessage().isSentOrAcknowledged {
+                     statusState = .clock(PresentationResourcesChatList.clockFrameImage(item.presentationData.theme), PresentationResourcesChatList.clockMinImage(item.presentationData.theme))
+                 } else if message.id.peerId != account.peerId {
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListNode.swift b/submodules/ChatListUI/Sources/Node/ChatListNode.swift
+index ab60a3b2..af2d8906 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListNode.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListNode.swift
+@@ -624,7 +624,8 @@ private func mappedInsertEntries(context: AccountContext, nodeInteraction: ChatL
+                             displayAsTopicList: peerEntry.displayAsTopicList,
+                             tags: chatListItemTags(location: location, accountPeerId: context.account.peerId, isPremium: isPremium, peer: peer.chatMainPeer, isUnread: combinedReadState?.isUnread ?? false, isMuted: isRemovedFromTotalUnreadCount, isContact: isContact, hasUnseenMentions: hasUnseenMentions, chatListFilters: chatListFilters),
+                             isSideListAllThreadsItem: peerEntry.isSideListAllThreadsItem,
+-                            isSpam: peerEntry.isSpam
++                            isSpam: peerEntry.isSpam,
++                            scheduledPreview: peerEntry.scheduledPreview
+                         )),
+                         editing: editing,
+                         hasActiveRevealControls: hasActiveRevealControls,
+@@ -1005,7 +1006,8 @@ private func mappedUpdateEntries(context: AccountContext, nodeInteraction: ChatL
+                                 displayAsTopicList: peerEntry.displayAsTopicList,
+                                 tags: chatListItemTags(location: location, accountPeerId: context.account.peerId, isPremium: isPremium, peer: peer.chatMainPeer, isUnread: combinedReadState?.isUnread ?? false, isMuted: isRemovedFromTotalUnreadCount, isContact: isContact, hasUnseenMentions: hasUnseenMentions, chatListFilters: chatListFilters),
+                                 isSideListAllThreadsItem: peerEntry.isSideListAllThreadsItem,
+-                                isSpam: peerEntry.isSpam
++                                isSpam: peerEntry.isSpam,
++                                scheduledPreview: peerEntry.scheduledPreview
+                             )),
+                             editing: editing,
+                             hasActiveRevealControls: hasActiveRevealControls,
+@@ -1488,6 +1490,19 @@ public final class ChatListNode: ListViewImpl {
+     
+     private let viewProcessingQueue = Queue()
+     private var chatListView: ChatListNodeView?
++    /// The visible list entry is authoritative: a draft or any real history takes precedence.
++    public func isScheduledOnlyPeer(_ peerId: EnginePeer.Id) -> Bool {
++        guard let view = self.chatListView else {
++            return false
++        }
++        return view.filteredEntries.contains { entry in
++            guard case let .PeerEntry(data) = entry, data.peer.peerId == peerId else {
++                return false
++            }
++            return data.messages.isEmpty && data.draftState == nil && data.mediaDraftContentType == nil && data.scheduledPreview != nil
++        }
++    }
++
+     public var entriesCount: Int {
+         if let chatListView = self.chatListView {
+             return chatListView.filteredEntries.count
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift b/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
+index 4be7bbd8..60fc0794 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
+@@ -99,6 +99,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
+         public internal(set) var index: EngineChatList.Item.Index
+         public internal(set) var presentationData: ChatListPresentationData
+         public internal(set) var messages: [EngineMessage]
++        public internal(set) var scheduledPreview: EngineMessage?
+         public internal(set) var readState: EnginePeerReadCounters?
+         public internal(set) var isRemovedFromTotalUnreadCount: Bool
+         public internal(set) var draftState: ChatListItemContent.DraftState?
+@@ -158,6 +159,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
+             self.index = index
+             self.presentationData = presentationData
+             self.messages = messages
++            self.scheduledPreview = nil
+             self.readState = readState
+             self.isRemovedFromTotalUnreadCount = isRemovedFromTotalUnreadCount
+             self.draftState = draftState
+@@ -254,6 +256,9 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
+             } else if (lhs.draftState != nil) != (rhs.draftState != nil) {
+                 return false
+             }
++            if lhs.scheduledPreview != rhs.scheduledPreview {
++                return false
++            }
+             if lhs.mediaDraftContentType != rhs.mediaDraftContentType {
+                 return false
+             }
+@@ -808,6 +813,7 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
+             displayAsTopicList: entry.displayAsTopicList
+         )
+         peerEntryData.isSpam = entry.isSpam
++        peerEntryData.scheduledPreview = entry.scheduledPreview
+         let entry: ChatListNodeEntry = .PeerEntry(peerEntryData)
+         
+         if let threadInfo, threadInfo.isHidden {
+diff --git a/submodules/Postbox/Sources/ChatListTable.swift b/submodules/Postbox/Sources/ChatListTable.swift
+index c994f559..656107d7 100644
+--- a/submodules/Postbox/Sources/ChatListTable.swift
++++ b/submodules/Postbox/Sources/ChatListTable.swift
+@@ -416,6 +416,20 @@ final class ChatListTable: Table {
+             } else if let embeddedChatStateOverrideTimestamp = embeddedChatStateOverrideTimestamp, embeddedChatStateOverrideTimestamp != 0 {
+                 topMessageIndex = MessageIndex(id: MessageId(peerId: peerId, namespace: 0, id: 1), timestamp: embeddedChatStateOverrideTimestamp)
+                 rawTopMessageIndex = nil
++            } else if let scheduledIndex = messageHistoryTable.scheduledChatListPreviewIndex(peerId: peerId) {
++                // A scheduled-only row is a local chat-list index, not an ordinary last message.
++                // Keep its activity order when a local scheduled message becomes a cloud message,
++                // or when the delivery time is changed. Future delivery dates never reorder chats.
++                let previous = self.indexTable.get(peerId: peerId).topMessageIndex
++                let namespaces = postbox.seedConfiguration.chatListScheduledPreviewNamespaces[peerId.namespace] ?? []
++                let activityTimestamp: Int32
++                if let previous, namespaces.contains(previous.id.namespace) {
++                    activityTimestamp = previous.timestamp
++                } else {
++                    activityTimestamp = Int32(Date().timeIntervalSince1970)
++                }
++                topMessageIndex = MessageIndex(id: scheduledIndex.id, timestamp: activityTimestamp)
++                rawTopMessageIndex = nil
+             } else {
+                 topMessageIndex = nil
+                 rawTopMessageIndex = nil
+diff --git a/submodules/Postbox/Sources/ChatListView.swift b/submodules/Postbox/Sources/ChatListView.swift
+index e85764f1..7efc241a 100644
+--- a/submodules/Postbox/Sources/ChatListView.swift
++++ b/submodules/Postbox/Sources/ChatListView.swift
+@@ -83,6 +83,8 @@ public enum ChatListEntry: Comparable {
+     public struct MessageEntryData: Equatable {
+         public var index: ChatListIndex
+         public var messages: [Message]
++        /// Visible only in the chat list, excluded from ordinary history and read counters.
++        public var scheduledPreview: Message?
+         public var readState: ChatListViewReadState?
+         public var isRemovedFromTotalUnreadCount: Bool
+         public var embeddedInterfaceState: StoredPeerChatInterfaceState?
+@@ -113,10 +115,12 @@ public enum ChatListEntry: Comparable {
+             isContact: Bool,
+             autoremoveTimeout: Int32?,
+             storyStats: PeerStoryStats?,
+-            extractedCachedData: AnyHashable?
++            extractedCachedData: AnyHashable?,
++            scheduledPreview: Message? = nil
+         ) {
+             self.index = index
+             self.messages = messages
++            self.scheduledPreview = scheduledPreview
+             self.readState = readState
+             self.isRemovedFromTotalUnreadCount = isRemovedFromTotalUnreadCount
+             self.embeddedInterfaceState = embeddedInterfaceState
+@@ -139,6 +143,11 @@ public enum ChatListEntry: Comparable {
+             if lhs.readState != rhs.readState {
+                 return false
+             }
++            if lhs.scheduledPreview?.id != rhs.scheduledPreview?.id
++                || lhs.scheduledPreview?.stableVersion != rhs.scheduledPreview?.stableVersion
++                || lhs.scheduledPreview?.timestamp != rhs.scheduledPreview?.timestamp {
++                return false
++            }
+             if lhs.messages.count != rhs.messages.count {
+                 return false
+             }
+@@ -272,6 +281,7 @@ enum MutableChatListEntry: Equatable {
+     struct MessageEntryData {
+         var index: ChatListIndex
+         var messages: [Message]
++        var scheduledPreview: Message?
+         var readState: ChatListViewReadState?
+         var notificationSettings: PeerNotificationSettings?
+         var isRemovedFromTotalUnreadCount: Bool
+@@ -305,10 +315,12 @@ enum MutableChatListEntry: Equatable {
+             isContact: Bool,
+             autoremoveTimeout: Int32?,
+             storyStats: PeerStoryStats?,
+-            extractedCachedData: AnyHashable?
++            extractedCachedData: AnyHashable?,
++            scheduledPreview: Message? = nil
+         ) {
+             self.index = index
+             self.messages = messages
++            self.scheduledPreview = scheduledPreview
+             self.readState = readState
+             self.notificationSettings = notificationSettings
+             self.isRemovedFromTotalUnreadCount = isRemovedFromTotalUnreadCount
+@@ -969,7 +981,8 @@ final class MutableChatListView {
+                 isContact: isContact,
+                 autoremoveTimeout: autoremoveTimeout,
+                 storyStats: storyStats,
+-                extractedCachedData: extractedCachedData
++                extractedCachedData: extractedCachedData,
++                scheduledPreview: postbox.messageHistoryTable.scheduledChatListPreview(for: index, messageIndex: messageIndex).map(postbox.renderIntermediateMessage)
+             ))
+         default:
+             return nil
+@@ -1026,7 +1039,8 @@ public final class ChatListView {
+                     isContact: entryData.isContact,
+                     autoremoveTimeout: entryData.autoremoveTimeout,
+                     storyStats: entryData.storyStats,
+-                    extractedCachedData: entryData.extractedCachedData
++                    extractedCachedData: entryData.extractedCachedData,
++                    scheduledPreview: entryData.scheduledPreview
+                 )))
+             case let .HoleEntry(hole):
+                 entries.removeAll()
+@@ -1062,7 +1076,8 @@ public final class ChatListView {
+                         isContact: entryData.isContact,
+                         autoremoveTimeout: entryData.autoremoveTimeout,
+                         storyStats: entryData.storyStats,
+-                        extractedCachedData: entryData.extractedCachedData
++                        extractedCachedData: entryData.extractedCachedData,
++                        scheduledPreview: entryData.scheduledPreview
+                     )),
+                     info: entry.info
+                 ))
+diff --git a/submodules/Postbox/Sources/ChatListViewState.swift b/submodules/Postbox/Sources/ChatListViewState.swift
+index 44b8c7d8..f8e488c5 100644
+--- a/submodules/Postbox/Sources/ChatListViewState.swift
++++ b/submodules/Postbox/Sources/ChatListViewState.swift
+@@ -1757,7 +1757,8 @@ struct ChatListViewState {
+                         isContact: postbox.contactsTable.isContact(peerId: index.messageIndex.id.peerId),
+                         autoremoveTimeout: autoremoveTimeout,
+                         storyStats: storyStats,
+-                        extractedCachedData: extractedCachedData
++                        extractedCachedData: extractedCachedData,
++                        scheduledPreview: postbox.messageHistoryTable.scheduledChatListPreview(for: index, messageIndex: messageIndex).map(postbox.renderIntermediateMessage)
+                     ))
+                     if directionIndex == 0 {
+                         self.stateBySpace[space]!.orderedEntries.setLowerOrAtAnchorAtArrayIndex(listIndex, to: updatedEntry)
+diff --git a/submodules/Postbox/Sources/MessageHistoryTable.swift b/submodules/Postbox/Sources/MessageHistoryTable.swift
+index 2b20b97d..11618ac8 100644
+--- a/submodules/Postbox/Sources/MessageHistoryTable.swift
++++ b/submodules/Postbox/Sources/MessageHistoryTable.swift
+@@ -889,6 +889,39 @@ final class MessageHistoryTable: Table {
+         return topIndex
+     }
+     
++    /// Earliest scheduled delivery, selected without changing the ordinary history namespaces.
++    func scheduledChatListPreviewIndex(peerId: PeerId) -> MessageIndex? {
++        guard let namespaces = self.seedConfiguration.chatListScheduledPreviewNamespaces[peerId.namespace] else {
++            return nil
++        }
++        var result: MessageIndex?
++        for namespace in namespaces {
++            self.valueBox.range(self.table, start: self.lowerBound(peerId: peerId, namespace: namespace), end: self.upperBound(peerId: peerId, namespace: namespace), keys: { key in
++                let candidate = extractKey(key)
++                if let current = result {
++                    if candidate.timestamp < current.timestamp || (candidate.timestamp == current.timestamp && candidate.id < current.id) {
++                        result = candidate
++                    }
++                } else {
++                    result = candidate
++                }
++                return false
++            }, limit: 1)
++        }
++        return result
++    }
++
++    /// The synthetic chat-list index is not a real history message. Resolve its preview separately.
++    func scheduledChatListPreview(for index: ChatListIndex, messageIndex: MessageIndex?) -> IntermediateMessage? {
++        guard messageIndex == nil,
++              let namespaces = self.seedConfiguration.chatListScheduledPreviewNamespaces[index.messageIndex.id.peerId.namespace],
++              namespaces.contains(index.messageIndex.id.namespace),
++              let preview = self.scheduledChatListPreviewIndex(peerId: index.messageIndex.id.peerId) else {
++            return nil
++        }
++        return self.getMessage(preview)
++    }
++
+     func topMessage(peerId: PeerId) -> IntermediateMessage? {
+         return self.topIndex(peerId: peerId).flatMap(self.getMessage)
+     }
+diff --git a/submodules/Postbox/Sources/SeedConfiguration.swift b/submodules/Postbox/Sources/SeedConfiguration.swift
+index 5f196c1a..3e9c4b75 100644
+--- a/submodules/Postbox/Sources/SeedConfiguration.swift
++++ b/submodules/Postbox/Sources/SeedConfiguration.swift
+@@ -47,6 +47,8 @@ public final class SeedConfiguration {
+     public let messageNamespacesRequiringGroupStatsValidation: Set<MessageId.Namespace>
+     public let defaultMessageNamespaceReadStates: [MessageId.Namespace: PeerReadState]
+     public let chatMessagesNamespaces: Set<MessageId.Namespace>
++    /// A separate chat-list-only preview for scheduled queues; never ordinary history.
++    public let chatListScheduledPreviewNamespaces: [PeerId.Namespace: Set<MessageId.Namespace>]
+     public let getGlobalNotificationSettings: (Transaction) -> PostboxGlobalNotificationSettings?
+     public let defaultGlobalNotificationSettings: PostboxGlobalNotificationSettings
+     public let mergeMessageAttributes: ([MessageAttribute], inout [MessageAttribute]) -> Void
+@@ -105,6 +107,7 @@ public final class SeedConfiguration {
+         messageNamespacesRequiringGroupStatsValidation: Set<MessageId.Namespace>,
+         defaultMessageNamespaceReadStates: [MessageId.Namespace: PeerReadState],
+         chatMessagesNamespaces: Set<MessageId.Namespace>,
++        chatListScheduledPreviewNamespaces: [PeerId.Namespace: Set<MessageId.Namespace>] = [:],
+         getGlobalNotificationSettings: @escaping (Transaction) -> PostboxGlobalNotificationSettings?,
+         defaultGlobalNotificationSettings: PostboxGlobalNotificationSettings,
+         mergeMessageAttributes: @escaping ([MessageAttribute], inout [MessageAttribute]) -> Void,
+@@ -139,6 +142,7 @@ public final class SeedConfiguration {
+         self.messageNamespacesRequiringGroupStatsValidation = messageNamespacesRequiringGroupStatsValidation
+         self.defaultMessageNamespaceReadStates = defaultMessageNamespaceReadStates
+         self.chatMessagesNamespaces = chatMessagesNamespaces
++        self.chatListScheduledPreviewNamespaces = chatListScheduledPreviewNamespaces
+         self.getGlobalNotificationSettings = getGlobalNotificationSettings
+         self.defaultGlobalNotificationSettings = defaultGlobalNotificationSettings
+         self.mergeMessageAttributes = mergeMessageAttributes
+diff --git a/submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift b/submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift
+index 9fc2a6ca..4f7024f9 100644
+--- a/submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift
++++ b/submodules/TelegramCore/Sources/SyncCore/SyncCore_StandaloneAccountTransaction.swift
+@@ -108,6 +108,7 @@ public let telegramPostboxSeedConfiguration: SeedConfiguration = {
+         messageNamespacesRequiringGroupStatsValidation: [Namespaces.Message.Cloud],
+         defaultMessageNamespaceReadStates: [Namespaces.Message.Local: .idBased(maxIncomingReadId: 0, maxOutgoingReadId: 0, maxKnownId: 0, count: 0, markedUnread: false)],
+         chatMessagesNamespaces: Set([Namespaces.Message.Cloud, Namespaces.Message.Local, Namespaces.Message.SecretIncoming]),
++        chatListScheduledPreviewNamespaces: [Namespaces.Peer.CloudUser: Namespaces.Message.allScheduled],
+         getGlobalNotificationSettings: { transaction -> PostboxGlobalNotificationSettings? in
+             (transaction.getPreferencesEntry(key: PreferencesKeys.globalNotifications)?.get(GlobalNotificationSettings.self)).flatMap { settings in
+                 return PostboxGlobalNotificationSettings(defaultIncludePeer: { peer in
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Messages/ChatList.swift b/submodules/TelegramCore/Sources/TelegramEngine/Messages/ChatList.swift
+index 3fc65904..62d63e2a 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Messages/ChatList.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Messages/ChatList.swift
+@@ -146,6 +146,7 @@ public final class EngineChatList: Equatable {
+         public let id: Id
+         public let index: Index
+         public let messages: [EngineMessage]
++        public let scheduledPreview: EngineMessage?
+         public let readCounters: EnginePeerReadCounters?
+         public let isMuted: Bool
+         public let draft: Draft?
+@@ -189,11 +190,13 @@ public final class EngineChatList: Equatable {
+             displayAsTopicList: Bool,
+             isPremiumRequiredToMessage: Bool,
+             mediaDraftContentType: EngineChatList.MediaDraftContentType?,
+-            isSpam: Bool = false
++            isSpam: Bool = false,
++            scheduledPreview: EngineMessage? = nil
+         ) {
+             self.id = id
+             self.index = index
+             self.messages = messages
++            self.scheduledPreview = scheduledPreview
+             self.readCounters = readCounters
+             self.isMuted = isMuted
+             self.draft = draft
+@@ -222,6 +225,9 @@ public final class EngineChatList: Equatable {
+             if lhs.index != rhs.index {
+                 return false
+             }
++            if lhs.scheduledPreview != rhs.scheduledPreview {
++                return false
++            }
+             if lhs.messages != rhs.messages {
+                 return false
+             }
+@@ -461,7 +467,8 @@ public extension EngineChatList.Item {
+             displayAsTopicList: self.displayAsTopicList,
+             isPremiumRequiredToMessage: self.isPremiumRequiredToMessage,
+             mediaDraftContentType: self.mediaDraftContentType,
+-            isSpam: self.isSpam
++            isSpam: self.isSpam,
++            scheduledPreview: self.scheduledPreview
+         )
+     }
+ }
+@@ -622,7 +629,8 @@ extension EngineChatList.Item {
+                 displayAsTopicList: displayAsTopicList,
+                 isPremiumRequiredToMessage: isPremiumRequiredToMessage,
+                 mediaDraftContentType: mediaDraftContentType,
+-                isSpam: isSpam
++                isSpam: isSpam,
++                scheduledPreview: entryData.scheduledPreview.map(EngineMessage.init)
+             )
+         case .HoleEntry:
+             return nil
+diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenRowActions.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenRowActions.swift
+index 97e2f26e..a4342085 100644
+--- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenRowActions.swift
++++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenRowActions.swift
+@@ -48,6 +48,20 @@ extension ChatListV2Screen {
+                     return
+                 }
+                 
++                // Only a scheduled-only row opens the native scheduled-message screen. Existing chats keep normal navigation.
++                let selectedPage = self.inlineData ?? self.shared.currentPageData
++                let isScheduledOnly = selectedPage.current?.entries.contains { entry in
++                    guard case let .PeerEntry(data) = entry, data.peer.peerId == peer.id else { return false }
++                    return data.messages.isEmpty && data.draftState == nil && data.mediaDraftContentType == nil && data.scheduledPreview != nil
++                } ?? false
++                if threadId == nil, promoInfo == nil, peer.id != self.context.account.peerId, isScheduledOnly,
++                   let navigationController = self.navigationController as? NavigationController {
++                    let controller = self.context.sharedContext.makeChatController(context: self.context, chatLocation: .peer(id: peer.id), subject: .scheduledMessages, botStart: nil, mode: .standard(.default), params: nil)
++                    controller.navigationPresentation = .modal
++                    navigationController.pushViewController(controller)
++                    self.clearRowHighlight()
++                    return
++                }
+                 let subject: ChatControllerSubject? = nil
+                 
+                 var forumSourcePeer: Signal<EnginePeer?, NoError> = .single(nil)
